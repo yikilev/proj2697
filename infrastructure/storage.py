@@ -1,19 +1,23 @@
-"""Контракт полного индекса и транзакционное SQLite-хранилище."""
+"""Согласованные снимки индекса и единственное рабочее хранилище PostgreSQL."""
 
 import json
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+import psycopg
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, ConfigDict
 
-from domain.models import RequiredText, Thesis
+from domain.annotation import split_annotation
+from domain.models import RequiredText, Supervisor, Thesis
 from external.embedder import ModelDescription, validate_vectors
+
+
+CATALOG_THESIS_ID = "u.code || '-' || w.source_work_id"
 
 
 class IndexMetadata(BaseModel):
@@ -34,6 +38,12 @@ class IndexSnapshot:
 
 
 class IndexStorage(Protocol):
+    def catalog_stats(self) -> dict[str, int]:
+        ...
+
+    def load_supervisors(self, thesis_ids: list[str]) -> dict[str, list[Supervisor]]:
+        ...
+
     def load_snapshot(self) -> IndexSnapshot | None:
         """Прочитать карточки, векторы и метаданные одной согласованной версии.
 
@@ -49,72 +59,45 @@ class IndexStorage(Protocol):
         ...
 
 
-class SQLiteStorage:
-    """Файловая БД; каждое обращение открывает и закрывает своё соединение.
+class _Connection(psycopg.Connection):
+    @classmethod
+    def connect(cls, *args, **kwargs):
+        # Pool logs connection failures in its worker threads. Never log DSN details.
+        try:
+            return super().connect(*args, **kwargs)
+        except psycopg.Error:
+            raise psycopg.OperationalError("PostgreSQL connection failed") from None
 
-    Векторы хранятся как IEEE 754 float32 little-endian (NumPy ``<f4``).
-    Отсутствующий файл даёт None при чтении, существующая некорректная БД —
-    исключение. Порядок карточек при загрузке — по ID, порядок входа не хранится.
-    """
 
-    def __init__(self, path: str | Path):
-        self.path = Path(path).absolute()
+class PostgresStorage:
+    """Пул на срок жизни приложения; float32 little-endian в BYTEA, поиск в памяти."""
+
+    def __init__(self, database_url: str):
+        self.pool = ConnectionPool(
+            database_url, connection_class=_Connection,
+            min_size=1, max_size=4, timeout=10, open=False,
+            kwargs={"row_factory": dict_row, "connect_timeout": 5},
+        )
+        try:
+            self.pool.open(wait=True, timeout=10)
+        except Exception:
+            self.pool.close()
+            raise
+
+    def close(self) -> None:
+        self.pool.close()
 
     @contextmanager
-    def _transaction(self, *, write: bool) -> Iterator[sqlite3.Connection]:
-        if write:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        uri = self.path.as_uri() + ("?mode=rwc" if write else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as connection:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA foreign_keys = ON")
-            # Контекст соединения завершает транзакцию, но сам его не закрывает.
-            with connection:
-                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                yield connection
-
-    @staticmethod
-    def _check_schema(connection: sqlite3.Connection) -> None:
-        # Проверяем структуру, не читая векторы в режиме BM25.
-        expected = {
-            "cards": {"id", "title", "abstract", "url", "keywords", "author", "year"},
-            "vectors": {"card_id", "vector"},
-            "index_state": {"id", "kind", "metadata"},
-        }
-        for table, columns in expected.items():
-            actual = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
-            if actual != columns:
-                raise ValueError(f"Invalid SQLite schema: {table}")
-
-    @staticmethod
-    def _create_schema(connection: sqlite3.Connection) -> None:
-        # executescript делает неявный COMMIT: DDL выполняется по одному запросу.
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS cards (
-                id TEXT PRIMARY KEY NOT NULL,
-                title TEXT NOT NULL,
-                abstract TEXT NOT NULL,
-                url TEXT NOT NULL,
-                keywords TEXT NOT NULL,
-                author TEXT,
-                year INTEGER
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS vectors (
-                card_id TEXT PRIMARY KEY NOT NULL REFERENCES cards(id),
-                vector BLOB NOT NULL CHECK(typeof(vector) = 'blob')
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS index_state (
-                id INTEGER PRIMARY KEY CHECK(id = 1),
-                kind TEXT NOT NULL CHECK(kind IN ('cards', 'snapshot')),
-                metadata TEXT,
-                CHECK((kind = 'cards' AND metadata IS NULL)
-                   OR (kind = 'snapshot' AND metadata IS NOT NULL))
-            )
-        """)
+    def _transaction(self, *, write: bool):
+        with self.pool.connection() as connection:
+            if write:
+                # Serialize corpus replacements across connections.
+                connection.execute("SELECT pg_advisory_xact_lock(2697, 2)")
+            else:
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            from infrastructure.migrations import check_schema
+            check_schema(connection)
+            yield connection
 
     @staticmethod
     def _validate_cards(cards: tuple[Thesis, ...]) -> tuple[Thesis, ...]:
@@ -143,24 +126,16 @@ class SQLiteStorage:
         )
         self._replace(cards, IndexSnapshot(cards, snapshot.vector_ids, vectors, metadata))
 
-    def _replace(self, cards: tuple[Thesis, ...], snapshot: IndexSnapshot | None) -> None:
-        try:
-            self.path.stat()
-        except FileNotFoundError:
-            existing = False
-        else:
-            existing = True
-        with self._transaction(write=True) as connection:
-            if existing:
-                self._check_schema(connection)
-            else:
-                self._create_schema(connection)
+    def _replace(
+        self, cards: tuple[Thesis, ...], snapshot: IndexSnapshot | None,
+    ) -> None:
+        with self._transaction(write=True) as connection, connection.cursor() as cursor:
             connection.execute("DELETE FROM vectors")
             connection.execute("DELETE FROM index_state")
             connection.execute("DELETE FROM cards")
-            connection.executemany(
+            cursor.executemany(
                 "INSERT INTO cards (id, title, abstract, url, keywords, author, year) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                 [
                     (card.id, card.title, card.abstract, str(card.url),
                      json.dumps(card.keywords, ensure_ascii=False), card.author, card.year)
@@ -168,86 +143,199 @@ class SQLiteStorage:
                 ],
             )
             if snapshot is not None:
-                connection.executemany(
-                    "INSERT INTO vectors (card_id, vector) VALUES (?, ?)",
+                cursor.executemany(
+                    "INSERT INTO vectors (card_id, vector) VALUES (%s, %s)",
                     [
                         (card_id, vector.astype("<f4").tobytes())
                         for card_id, vector in zip(snapshot.vector_ids, snapshot.vectors)
                     ],
                 )
             connection.execute(
-                "INSERT INTO index_state (id, kind, metadata) VALUES (1, ?, ?)",
+                "INSERT INTO index_state (id, kind, metadata) VALUES (1, %s, %s)",
                 ("cards", None) if snapshot is None else
                 ("snapshot", snapshot.metadata.model_dump_json()),
             )
 
-    def load_cards(self, *, validate_snapshot: bool = True) -> tuple[Thesis, ...] | None:
-        """Прочитать корпус любого режима; None только для отсутствующего файла.
+    def read_catalog(self) -> tuple[Thesis, ...]:
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(f"""
+                SELECT {CATALOG_THESIS_ID} AS id, w.title,
+                       w.annotation AS abstract, w.work_keywords AS keywords,
+                       w.author_name AS author, w.defense_year AS year, w.source_url AS url
+                FROM works AS w JOIN universities AS u ON u.id = w.university_id
+                ORDER BY w.id
+            """).fetchall()
+        cards = []
+        for row in rows:
+            if row["keywords"] is None and row["abstract"] is not None:
+                row["abstract"], row["keywords"] = split_annotation(row["abstract"])
+            cards.append(Thesis.model_validate(row))
+        return tuple(cards)
 
-        По умолчанию проверяется и полный индекс. Для лексического поиска
-        validate_snapshot=False пропускает чтение векторов и проверку модели.
-        """
-        loaded = self._load(validate_snapshot=validate_snapshot)
+    def catalog_stats(self) -> dict[str, int]:
+        with self.pool.connection() as connection:
+            return connection.execute("""
+                SELECT (SELECT COUNT(*) FROM works) AS works_count,
+                       (SELECT COUNT(*) FROM supervisors) AS supervisors_count
+            """).fetchone()
+
+    def load_supervisors(self, thesis_ids: list[str]) -> dict[str, list[Supervisor]]:
+        if not thesis_ids:
+            return {}
+        with self.pool.connection() as connection:
+            rows = connection.execute(f"""
+                SELECT {CATALOG_THESIS_ID} AS thesis_id, s.id, s.full_name, s.profile_url
+                FROM works AS w
+                JOIN universities AS u ON u.id = w.university_id
+                JOIN work_supervisors AS ws ON ws.work_id = w.id
+                JOIN supervisors AS s ON s.id = ws.supervisor_id
+                WHERE ({CATALOG_THESIS_ID}) = ANY(%s)
+                ORDER BY thesis_id, ws.supervisor_order, s.id
+            """, (thesis_ids,)).fetchall()
+        supervisors: dict[str, list[Supervisor]] = {}
+        for row in rows:
+            thesis_id = row.pop("thesis_id")
+            supervisors.setdefault(thesis_id, []).append(Supervisor.model_validate(row))
+        return supervisors
+
+    def load_cards(self, *, validate_snapshot: bool = True) -> tuple[Thesis, ...] | None:
+        with self._transaction(write=False) as connection:
+            loaded = self._read(connection, validate_snapshot=validate_snapshot)
         return None if loaded is None else loaded[0]
 
     def load_snapshot(self) -> IndexSnapshot | None:
-        """None — отсутствующий файл или корректный корпус в режиме cards."""
-        loaded = self._load()
+        with self._transaction(write=False) as connection:
+            loaded = self._read(connection)
         return None if loaded is None else loaded[1]
 
-    def _load(
-        self, *, validate_snapshot: bool = True,
-    ) -> tuple[tuple[Thesis, ...], IndexSnapshot | None] | None:
-        try:
-            self.path.stat()
-        except FileNotFoundError:
+    @staticmethod
+    def _read(connection, *, validate_snapshot: bool = True):
+        states = connection.execute("SELECT id, kind, metadata FROM index_state").fetchall()
+        card_rows = connection.execute(
+            'SELECT id, title, abstract, url, keywords, author, year FROM cards ORDER BY id COLLATE "C"'
+        ).fetchall()
+        if not states and not card_rows:
+            if connection.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+                raise ValueError("Vectors without index state")
             return None
-        with self._transaction(write=False) as connection:
-            self._check_schema(connection)
-            states = connection.execute("SELECT id, kind, metadata FROM index_state").fetchall()
-            if len(states) != 1 or states[0]["id"] != 1:
-                raise ValueError("Invalid index state: expected one state record")
-            state = states[0]
-            card_rows = connection.execute(
-                "SELECT id, title, abstract, url, keywords, author, year FROM cards ORDER BY id"
-            ).fetchall()
-            cards = tuple(
-                Thesis.model_validate({**dict(row), "keywords": json.loads(row["keywords"])})
-                for row in card_rows
+        rows = None if not validate_snapshot else connection.execute(
+            'SELECT card_id, vector FROM vectors ORDER BY card_id COLLATE "C"'
+        ).fetchall()
+        if len(states) != 1 or states[0]["id"] != 1:
+            raise ValueError("Invalid index state: expected one state record")
+        state = states[0]
+        cards = tuple(
+            Thesis.model_validate({**dict(row), "keywords": json.loads(row["keywords"])})
+            for row in card_rows
+        )
+        if not cards or len({card.id for card in cards}) != len(cards):
+            raise ValueError("Stored corpus must be nonempty with unique IDs")
+        if any(card.id != row["id"] for card, row in zip(cards, card_rows)):
+            raise ValueError("Stored card IDs must be canonical")
+        if state["kind"] == "cards":
+            if state["metadata"] is not None:
+                raise ValueError("Cards-only state contains model metadata")
+        elif state["kind"] != "snapshot" or state["metadata"] is None:
+            raise ValueError("Invalid full index state or missing metadata")
+        if rows is None:
+            return cards, None
+        if state["kind"] == "cards":
+            if rows:
+                raise ValueError("Cards-only state contains vectors or model metadata")
+            return cards, None
+        metadata = IndexMetadata.model_validate_json(state["metadata"])
+        if metadata.model.normalization != "l2":
+            raise ValueError("Stored vectors must be L2-normalized")
+        vector_ids = tuple(row["card_id"] for row in rows)
+        if len(set(vector_ids)) != len(vector_ids) or set(vector_ids) != {card.id for card in cards}:
+            raise ValueError("Stored card IDs and vector IDs must match uniquely")
+        dimension = metadata.model.dimension
+        # Сначала сверяем длины BYTEA: повреждённая размерность не должна
+        # приводить к выделению произвольно большой матрицы.
+        for row in rows:
+            blob = row["vector"]
+            if not isinstance(blob, bytes) or len(blob) != dimension * 4:
+                raise ValueError(f"Invalid float32 BYTEA for card {row['card_id']!r}")
+        vectors = np.empty((len(rows), dimension), dtype=np.float32)
+        for i, row in enumerate(rows):
+            vectors[i] = np.frombuffer(row["vector"], dtype="<f4")
+        vectors = validate_vectors(vectors, shape=(len(rows), dimension))
+        return cards, IndexSnapshot(cards, vector_ids, vectors, metadata)
+
+    def save_favorite_work(self, owner: str, thesis_id: str) -> bool:
+        with self.pool.connection() as conn:
+            work = conn.execute(
+                f"""SELECT w.id FROM works w JOIN universities u ON u.id = w.university_id
+                    WHERE ({CATALOG_THESIS_ID}) = %s FOR KEY SHARE OF w""", (thesis_id,),
+            ).fetchone()
+            if work is None:
+                return False
+            conn.execute(
+                "INSERT INTO favorite_works (owner_sub, work_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (owner, work["id"]),
             )
-            if not cards or len({card.id for card in cards}) != len(cards):
-                raise ValueError("Stored corpus must be nonempty with unique IDs")
-            if any(card.id != row["id"] for card, row in zip(cards, card_rows)):
-                raise ValueError("Stored card IDs must be canonical")
-            if state["kind"] == "cards":
-                if state["metadata"] is not None:
-                    raise ValueError("Cards-only state contains model metadata")
-            elif state["kind"] != "snapshot" or state["metadata"] is None:
-                raise ValueError("Invalid full index state or missing metadata")
-            if not validate_snapshot:
-                return cards, None
-            rows = connection.execute(
-                "SELECT card_id, vector FROM vectors ORDER BY card_id"
-            ).fetchall()
-            if state["kind"] == "cards":
-                if rows:
-                    raise ValueError("Cards-only state contains vectors or model metadata")
-                return cards, None
-            metadata = IndexMetadata.model_validate_json(state["metadata"])
-            if metadata.model.normalization != "l2":
-                raise ValueError("Stored vectors must be L2-normalized")
-            vector_ids = tuple(row["card_id"] for row in rows)
-            if len(set(vector_ids)) != len(vector_ids) or set(vector_ids) != {card.id for card in cards}:
-                raise ValueError("Stored card IDs and vector IDs must match uniquely")
-            dimension = metadata.model.dimension
-            # Сначала сверяем длины BLOB: повреждённая размерность не должна
-            # приводить к выделению произвольно большой матрицы.
-            for row in rows:
-                blob = row["vector"]
-                if not isinstance(blob, bytes) or len(blob) != dimension * 4:
-                    raise ValueError(f"Invalid float32 BLOB for card {row['card_id']!r}")
-            vectors = np.empty((len(rows), dimension), dtype=np.float32)
-            for i, row in enumerate(rows):
-                vectors[i] = np.frombuffer(row["vector"], dtype="<f4")
-            vectors = validate_vectors(vectors, shape=(len(rows), dimension))
-            return cards, IndexSnapshot(cards, vector_ids, vectors, metadata)
+            return True
+
+    def favorite_theses(self, owner: str) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(f"""
+                SELECT {CATALOG_THESIS_ID} AS id, w.title, w.annotation AS abstract, w.source_url AS url,
+                       COALESCE(w.work_keywords, ARRAY[]::text[]) AS keywords, w.author_name AS author,
+                       w.defense_year AS year
+                FROM favorite_works f JOIN works w ON w.id = f.work_id
+                JOIN universities u ON u.id = w.university_id
+                WHERE f.owner_sub = %s
+            """, (owner,)).fetchall()
+
+    def remove_favorite_work(self, owner: str, thesis_id: str) -> None:
+        with self.pool.connection() as conn:
+            conn.execute(f"""
+                DELETE FROM favorite_works f USING works w JOIN universities u ON u.id = w.university_id
+                WHERE f.owner_sub = %s AND f.work_id = w.id AND ({CATALOG_THESIS_ID}) = %s
+            """, (owner, thesis_id))
+
+    def save_favorite_supervisor(self, owner: str, supervisor_id: int) -> bool:
+        with self.pool.connection() as conn:
+            supervisor = conn.execute(
+                "SELECT id FROM supervisors WHERE id = %s FOR KEY SHARE", (supervisor_id,),
+            ).fetchone()
+            if supervisor is None:
+                return False
+            conn.execute("""
+                INSERT INTO favorite_supervisors (owner_sub, supervisor_id)
+                VALUES (%s, %s) ON CONFLICT DO NOTHING
+            """, (owner, supervisor_id))
+            return True
+
+    def favorite_supervisors(self, owner: str) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute("""
+                SELECT s.id, s.full_name, s.profile_url
+                FROM favorite_supervisors f JOIN supervisors s ON s.id = f.supervisor_id
+                WHERE f.owner_sub = %s
+            """, (owner,)).fetchall()
+
+    def remove_favorite_supervisor(self, owner: str, supervisor_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("DELETE FROM favorite_supervisors WHERE owner_sub = %s AND supervisor_id = %s",
+                         (owner, supervisor_id))
+
+    def save_search(self, owner: str, query: str, search_mode: str, top_k: int) -> dict:
+        with self.pool.connection() as conn:
+            return conn.execute("""
+                INSERT INTO saved_searches (owner_sub, query, search_mode, top_k)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, query, search_mode, top_k, created_at
+            """, (owner, query, search_mode, top_k)).fetchone()
+
+    def saved_searches(self, owner: str) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute("""
+                SELECT id, query, search_mode, top_k, created_at
+                FROM saved_searches WHERE owner_sub = %s
+                ORDER BY created_at DESC, id DESC
+            """, (owner,)).fetchall()
+
+    def remove_saved_search(self, owner: str, search_id: int) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("DELETE FROM saved_searches WHERE owner_sub = %s AND id = %s", (owner, search_id))

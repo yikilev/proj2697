@@ -1,6 +1,6 @@
+from tests.conftest import database_contents, fail_publication
 import io
 import json
-from contextlib import closing
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from unittest.mock import Mock
@@ -13,7 +13,6 @@ import external.embedder as embedder
 import main
 from config import settings as settings_module
 from external.embedder import EncoderError, OllamaEncoder
-from infrastructure.storage import SQLiteStorage
 from scripts.build_index import main as build_cli
 from services.indexing import build_index
 from tests.test_indexing import corpus as corpus, records as records
@@ -38,7 +37,7 @@ def embeddings(*rows):
 @pytest.fixture
 def http(monkeypatch, tmp_path):
     monkeypatch.setattr(settings_module, 'PROJECT_ROOT', tmp_path)
-    for key in ('OLLAMA_ENABLED', 'OLLAMA_BASE_URL', 'OLLAMA_TIMEOUT_SECONDS', 'DATABASE_PATH'):
+    for key in ('OLLAMA_ENABLED', 'OLLAMA_BASE_URL', 'OLLAMA_TIMEOUT_SECONDS'):
         monkeypatch.delenv(key, raising=False)
     responses = [tags()]
     calls = []
@@ -140,12 +139,10 @@ def test_programming_error_not_masked(http):
         encoder.encode_query('query')
 
 
-def test_cli_real_adapters_lifespan_restart_and_failure(http, corpus, tmp_path, monkeypatch):
-    path = tmp_path / 'hybrid.sqlite3'
-    monkeypatch.setenv('DATABASE_PATH', str(path))
+def test_cli_real_adapters_lifespan_restart_and_failure(http, corpus, tmp_path, monkeypatch, postgres):
     http[0].extend([embeddings(vector(0), vector(1)), embeddings(vector(2))])
     assert build_cli(['--input', str(corpus), '--batch-size', '2']) == 0
-    before = path.read_bytes()
+    before = database_contents(postgres)
     monkeypatch.setenv('OLLAMA_ENABLED', 'true')
     for _ in range(2):
         http[0].extend([tags(), embeddings(vector(1)), TimeoutError()])
@@ -159,24 +156,22 @@ def test_cli_real_adapters_lifespan_restart_and_failure(http, corpus, tmp_path, 
             assert any(hit['semantic_rank'] is not None for hit in result.json()['results'])
             assert client.post('/theses/search', json={'query': 'Поиск', 'search_mode': 'hybrid'}).status_code == 503
             assert client.post('/theses/search', json={'query': 'Поиск'}).status_code == 200
-    assert path.read_bytes() == before
+    assert database_contents(postgres) == before
     # После индексации единственный вход каждого embed — строка запроса.
     embeds = [json.loads(req.data)['input'] for req, _ in http[1] if req.data]
     assert all(isinstance(item, str) for item in embeds[2:])
     assert http[0] == []
 
 
-def test_disabled_integration_never_calls_ollama(http, tmp_path, monkeypatch):
-    monkeypatch.setenv('DATABASE_PATH', str(tmp_path / 'missing.sqlite3'))
+def test_disabled_integration_never_calls_ollama(http, tmp_path, monkeypatch, postgres):
     with TestClient(main.create_app()) as client:
         assert client.get('/health').status_code == 503
     assert http[1] == []
 
 
 @pytest.mark.parametrize('kind', ['digest', 'dimension', 'normalization'])
-def test_startup_rejects_unusable_index_with_command(http, corpus, tmp_path, monkeypatch, kind):
-    path = tmp_path / 'index.sqlite3'
-    storage = SQLiteStorage(path)
+def test_startup_rejects_unusable_index_with_command(http, corpus, tmp_path, monkeypatch, kind, postgres):
+    storage = postgres
     if kind != 'missing':
         http[0].append(embeddings(vector(), vector(), vector()))
         encoder = OllamaEncoder()
@@ -185,32 +180,31 @@ def test_startup_rejects_unusable_index_with_command(http, corpus, tmp_path, mon
         if kind == 'cards_only':
             storage.replace_cards(snapshot.cards)
         else:
-            import sqlite3
+            import psycopg
             metadata = snapshot.metadata.model_dump()
             metadata['model'][{'digest': 'version', 'dimension': 'dimension', 'normalization': 'normalization'}[kind]] = {
                 'digest': 'a' * 64, 'dimension': 768, 'normalization': 'none',
             }[kind]
-            with closing(sqlite3.connect(path)) as connection, connection:
-                connection.execute('UPDATE index_state SET metadata = ?', (json.dumps(metadata),))
+            with postgres.pool.connection() as connection:
+                connection.execute('UPDATE index_state SET metadata = %s', (json.dumps(metadata),))
         http[0].append(tags())
-    monkeypatch.setenv('DATABASE_PATH', str(path))
     monkeypatch.setenv('OLLAMA_ENABLED', 'true')
-    before = path.read_bytes() if path.exists() else None
+    before = database_contents(postgres)
     with pytest.raises(RuntimeError, match='python -m scripts.build_index --input'):
         with TestClient(main.create_app()):
             pytest.fail('startup must fail')
-    assert (path.read_bytes() if path.exists() else None) == before
+    assert (database_contents(postgres)) == before
 
 
-def test_failed_later_http_batch_preserves_sqlite(http, corpus, tmp_path):
-    storage = SQLiteStorage(tmp_path / 'index.sqlite3')
+def test_failed_later_http_batch_preserves_postgres(http, corpus, tmp_path, postgres):
+    storage = postgres
     http[0].extend([embeddings(vector(), vector(), vector()), embeddings(vector(), vector()), TimeoutError()])
     encoder = OllamaEncoder()
     build_index(corpus, encoder=encoder, storage=storage)
-    before = storage.path.read_bytes()
+    before = database_contents(postgres)
     with pytest.raises(EncoderError):
         build_index(corpus, encoder=encoder, storage=storage, batch_size=2)
-    assert storage.path.read_bytes() == before
+    assert database_contents(postgres) == before
 
 
 @pytest.mark.parametrize('name,value', [
@@ -226,16 +220,14 @@ def test_invalid_settings(http, monkeypatch, name, value):
 
 
 @pytest.mark.parametrize('cards_only', [False, True])
-def test_http_bootstrap_with_ollama_then_restart(http, corpus, tmp_path, monkeypatch, cards_only):
+def test_http_bootstrap_with_ollama_then_restart(http, corpus, tmp_path, monkeypatch, cards_only, postgres, admin_token):
     from services.indexing import read_corpus
-    path = tmp_path / 'http-index.sqlite3'
-    storage = SQLiteStorage(path)
+    storage = postgres
     if cards_only:
         storage.replace_cards(read_corpus(corpus))
-    before = path.read_bytes() if path.exists() else None
-    monkeypatch.setenv('DATABASE_PATH', str(path))
+    before = database_contents(postgres)
     monkeypatch.setenv('OLLAMA_ENABLED', 'true')
-    with TestClient(main.create_app()) as client:
+    with TestClient(main.create_app(), headers=admin_token) as client:
         assert client.get('/health').status_code == 503
         assert client.get('/health').json() == {
             'status': 'not_ready', 'index_loaded': False, 'documents_count': 0,
@@ -243,7 +235,7 @@ def test_http_bootstrap_with_ollama_then_restart(http, corpus, tmp_path, monkeyp
         }
         response = client.post('/theses/search', json={'query': 'Поиск', 'search_mode': 'hybrid'})
         assert response.status_code == 503 and 'PUT /theses' in response.json()['detail']
-        assert (path.read_bytes() if path.exists() else None) == before
+        assert (database_contents(postgres)) == before
         assert len(http[1]) == 1  # Только tags; startup не индексирует.
         http[0].append(embeddings(vector(0), vector(1), vector(2)))
         response = client.put('/theses', json={'cards': json.loads(corpus.read_text(encoding='utf-8'))})
@@ -255,9 +247,9 @@ def test_http_bootstrap_with_ollama_then_restart(http, corpus, tmp_path, monkeyp
         expected = {'z': 0, 'a': 1, 'b': 2}
         assert {key: int(row.argmax()) for key, row in zip(snapshot.vector_ids, snapshot.vectors)} == expected
         assert client.get('/health').status_code == 200
-    before = path.read_bytes()
+    before = database_contents(postgres)
     http[0].extend([tags(), embeddings(vector(1))])
-    with TestClient(main.create_app()) as client:
+    with TestClient(main.create_app(), headers=admin_token) as client:
         count = len(http[1])
         assert client.get('/health').status_code == 200
         assert client.post('/theses/search', json={'query': 'Поиск'}).status_code == 200
@@ -265,22 +257,20 @@ def test_http_bootstrap_with_ollama_then_restart(http, corpus, tmp_path, monkeyp
         result = client.post('/theses/search', json={'query': 'Поиск', 'search_mode': 'hybrid', 'debug': True})
         assert result.status_code == 200
         assert all(hit['semantic_rank'] for hit in result.json()['results'])
-    assert path.read_bytes() == before
+    assert database_contents(postgres) == before
     assert http[0] == []
 
 
 @pytest.mark.parametrize('loaded', [False, True])
 @pytest.mark.parametrize('failure', [TimeoutError(), embeddings([0.0] * 1024)])
-def test_http_later_batch_error_keeps_previous_state(http, corpus, tmp_path, monkeypatch, loaded, failure):
-    path = tmp_path / 'index.sqlite3'
-    monkeypatch.setenv('DATABASE_PATH', str(path))
+def test_http_later_batch_error_keeps_previous_state(http, corpus, tmp_path, monkeypatch, loaded, failure, postgres, admin_token):
     monkeypatch.setenv('OLLAMA_ENABLED', 'true')
-    with TestClient(main.create_app()) as client:
+    with TestClient(main.create_app(), headers=admin_token) as client:
         records = json.loads(corpus.read_text(encoding='utf-8'))
         if loaded:
             http[0].append(embeddings(vector(), vector(), vector()))
             assert client.put('/theses', json={'cards': records}).status_code == 200
-        before = path.read_bytes() if loaded else None
+        before = database_contents(postgres)
         old_service = client.app.state.search_service
         cards = [{**records[0], 'id': f'new-{i}'} for i in range(33)]
         http[0].extend([embeddings(*[vector()] * 32), failure])
@@ -288,7 +278,7 @@ def test_http_later_batch_error_keeps_previous_state(http, corpus, tmp_path, mon
         assert response.status_code == 503
         assert response.json() == {'detail': 'Энкодер временно недоступен; корпус не заменён'}
         assert client.app.state.search_service is old_service
-        assert (path.read_bytes() if path.exists() else None) == before
+        assert (database_contents(postgres)) == before
         assert client.get('/health').status_code == (200 if loaded else 503)
         if loaded:
             assert client.post('/theses/search', json={'query': 'Поиск'}).status_code == 200

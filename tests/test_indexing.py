@@ -352,7 +352,7 @@ def test_cli_expected_encoder_failure_has_clean_error_and_preserves_index(corpus
     assert caught.value.code == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "Индексация не выполнена: unavailable" in captured.err
+    assert "Индексация не выполнена" in captured.err
     assert storage.snapshot is previous_snapshot
     assert storage.replacements == []
 

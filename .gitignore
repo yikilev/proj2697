@@ -28,14 +28,6 @@ AGENTS.md
 *.pem
 *.key
 
-# Local SQLite databases, journals and WAL files
-*.db
-*.db-*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
-
 # Reproducible HTTP payloads and CLI arrays from README examples
 /data/generated/
 

@@ -1,19 +1,36 @@
-# Only runtime sources, pinned dependencies and the demonstration corpus.
-# Everything else (including .env, databases, venvs, model weights and Git) stays out.
+# Runtime allowlist: never include local databases, secrets or caches.
 **
 !requirements.txt
 !main.py
+!static/
+static/*
+!static/*.html
+!static/*.css
+!static/*.js
 !api/
+api/*
 !api/*.py
 !config/
+config/*
 !config/*.py
 !domain/
+domain/*
 !domain/*.py
 !external/
+external/*
 !external/*.py
 !infrastructure/
+infrastructure/*
 !infrastructure/*.py
 !services/
+services/*
 !services/*.py
+!scripts/
+scripts/*
+!scripts/*.py
+!infrastructure/migrations/
+infrastructure/migrations/*
+!infrastructure/migrations/*.sql
 !data/
+data/*
 !data/sample_theses.json

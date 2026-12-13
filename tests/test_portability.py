@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_relocated_project_import_search_restart_and_indexing(tmp_path):
+def test_relocated_project_import_search_restart_and_indexing(tmp_path, pg_url):
     project = tmp_path / "копия проекта"
     project.mkdir()
     shutil.copyfile(ROOT / "main.py", project / "main.py")
@@ -19,10 +19,12 @@ def test_relocated_project_import_search_restart_and_indexing(tmp_path):
         (project / package).mkdir()
         for source in (ROOT / package).glob("*.py"):
             shutil.copyfile(source, project / package / source.name)
+    shutil.copytree(ROOT / "infrastructure/migrations", project / "infrastructure/migrations")
+    shutil.copytree(ROOT / "static", project / "static")
     (project / "data").mkdir()
     shutil.copyfile(ROOT / "data/sample_theses.json", project / "data/sample_theses.json")
     (project / ".env").write_text(
-        "DATABASE_PATH='данные корпуса/index %#.sqlite3'\nOLLAMA_ENABLED=false\n",
+        f"DATABASE_URL={pg_url}\nOLLAMA_ENABLED=false\nADMIN_TOKEN=test-only-admin-token-0123456789abcdef\n",
         encoding="utf-8",
     )
     caller = tmp_path / "другой каталог"
@@ -46,19 +48,20 @@ import numpy as np
 from fastapi.testclient import TestClient
 from config.settings import PROJECT_ROOT, load_settings
 from external.embedder import EncodedDocuments, ModelDescription
-from infrastructure.storage import SQLiteStorage
+from infrastructure.storage import PostgresStorage
 from main import create_app
 from scripts.build_index import main as build_cli
 
 project = Path(sys.argv[1])
 assert PROJECT_ROOT == project
-path = project / "данные корпуса/index %#.sqlite3"
-assert load_settings().database_path == path
+storage = PostgresStorage(load_settings().database_url)
 cards = json.loads((project / "data/sample_theses.json").read_text(encoding="utf-8"))
 query = {"query": "Rasdaman", "debug": True}
-with TestClient(create_app()) as client:
+with TestClient(create_app(), headers={"Authorization": "Bearer " + load_settings().admin_token}) as client:
+    assert client.get("/").status_code == 200
+    assert client.get("/static/search.js").status_code == 200
     assert client.get("/health").status_code == 503
-    assert not path.exists()
+    assert storage.load_cards() is None
     assert client.put("/theses", json={"cards": cards}).json() == {
         "status": "ok", "documents_count": 6, "search_mode": "bm25",
     }
@@ -68,20 +71,21 @@ with TestClient(create_app()) as client:
     assert result["count"] == 1
     assert result["results"][0]["id"] == "hse-1162011207"
     assert result["results"][0]["score"] == 1 / 61
-before = path.read_bytes()
-with TestClient(create_app()) as client:
+before = storage.load_cards()
+with TestClient(create_app(), headers={"Authorization": "Bearer " + load_settings().admin_token}) as client:
     assert client.get("/health").json()["documents_count"] == 6
     assert client.post("/theses/search", json=query).json() == result
-assert path.read_bytes() == before
+assert storage.load_cards() == before
 
 class FakeEncoder:
     model = ModelDescription(identifier="test-only", version="1", dimension=2, normalization="l2")
     def encode_documents(self, texts):
         return EncodedDocuments(np.tile([1.0, 0.0], (len(texts), 1)), 0)
 
-# Реальный CLI, конфигурация и SQLite; подменён только энкодер, не проверяем Ollama.
+# Реальный CLI, конфигурация и PostgreSQL; подменён только энкодер, не проверяем Ollama.
 assert build_cli(["--input", "data/sample_theses.json"], encoder=FakeEncoder()) == 0
-assert len(SQLiteStorage(path).load_snapshot().cards) == 6
+assert len(storage.load_snapshot().cards) == 6
+storage.close()
 '''
     result = subprocess.run(
         [sys.executable, "-B", "-c", script, str(project)], cwd=caller, env=env,

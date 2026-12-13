@@ -3,17 +3,17 @@
 from typing import Annotated
 from itertools import count
 import logging
-import sqlite3
+import psycopg
 from time import perf_counter
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer
 
 from api.schemas import (
     HealthResponse, NotReadyHealthResponse, ReplaceThesesRequest,
-    ReplaceThesesResponse, SearchRequest, SearchResponse,
+    ReplaceThesesResponse, SearchRequest, SearchResponse, StatsResponse, ThesisResponse,
 )
-from domain.models import Thesis
 from external.embedder import EncoderError
 from services.indexing import prepare_index
 from services.search import BM25SearchService, SearchService
@@ -76,13 +76,17 @@ def search_theses(
     if service is None:
         service = get_search_service(request)
     try:
-        return service.search(body)
+        response = service.search(body)
     except EncoderError as error:
         raise HTTPException(status_code=503, detail="Энкодер временно недоступен") from error
+    supervisors = request.app.state.storage.load_supervisors([hit.id for hit in response.results])
+    for hit in response.results:
+        hit.supervisors = supervisors.get(hit.id, [])
+    return response
 
 
 @router.get(
-    "/theses/{thesis_id}", response_model=Thesis,
+    "/theses/{thesis_id}", response_model=ThesisResponse,
     summary="Получить карточку ВКР по ID",
     description="Карточка и ссылка на оригинал без поисковых оценок. Пример ID взят из демокорпуса.",
     responses={404: {"description": "ID не найден"}, 503: {"description": "Корпус не загружен"}},
@@ -90,23 +94,28 @@ def search_theses(
 def get_thesis(
     thesis_id: Annotated[str, Path(description="ID из результатов поиска", examples=["hse-1162011207"])],
     service: SearchDependency,
-) -> Thesis:
+    request: Request,
+) -> ThesisResponse:
     card = service.get_thesis(thesis_id)
     if card is None:
         raise HTTPException(status_code=404, detail="Работа не найдена")
-    return card
+    supervisors = request.app.state.storage.load_supervisors([card.id])
+    return ThesisResponse(**card.model_dump(), supervisors=supervisors.get(card.id, []))
 
 
 @router.put(
     "/theses", response_model=ReplaceThesesResponse,
+    dependencies=[Depends(HTTPBearer(auto_error=False))],
     summary="Полностью заменить корпус",
     description=(
+        "Требует Authorization: Bearer <ADMIN_TOKEN>. Без ADMIN_TOKEN запись отключена. "
         "**Удаляет прежние карточки и заменяет их переданным массивом cards.** "
         "Пример оставит в корпусе только одну демонстрационную работу. "
-        "Для поиска после первого Docker-запуска вызывать этот метод не нужно. "
-        "Новый корпус сохраняется в SQLite и используется после перезапуска."
+        "Новый корпус сохраняется в PostgreSQL и используется после перезапуска."
     ),
-    responses={503: {"description": "Хранилище или энкодер недоступен; корпус не заменён"}},
+    responses={401: {"description": "Требуется токен администратора"},
+               403: {"description": "Административные операции отключены"},
+               503: {"description": "Хранилище или энкодер недоступен; корпус не заменён"}},
 )
 def replace_theses(body: ReplaceThesesRequest, request: Request) -> ReplaceThesesResponse:
     state = request.app.state
@@ -140,7 +149,7 @@ def replace_theses(body: ReplaceThesesRequest, request: Request) -> ReplaceThese
             raise HTTPException(
                 status_code=503, detail="Энкодер временно недоступен; корпус не заменён",
             ) from error
-        except (OSError, sqlite3.OperationalError, sqlite3.IntegrityError) as error:
+        except (OSError, psycopg.OperationalError, psycopg.IntegrityError) as error:
             failure = "storage_error"
             raise HTTPException(
                 status_code=503, detail="Хранилище временно недоступно; корпус не заменён",
@@ -155,11 +164,25 @@ def replace_theses(body: ReplaceThesesRequest, request: Request) -> ReplaceThese
 
 
 @router.get(
+    "/stats", response_model=StatsResponse,
+    summary="Получить число работ и научных руководителей в каталоге",
+    responses={503: {"description": "Каталог недоступен"}},
+)
+def stats(request: Request) -> dict[str, int]:
+    storage = request.app.state.storage
+    if storage is None:
+        raise HTTPException(status_code=503, detail="Хранилище не инициализировано")
+    try:
+        return storage.catalog_stats()
+    except psycopg.OperationalError as error:
+        raise HTTPException(status_code=503, detail="Каталог временно недоступен") from error
+
+
+@router.get(
     "/health", response_model=HealthResponse,
     summary="Проверить готовность поиска",
     description=(
         "200 означает, что корпус загружен и поиск готов. До импорта — 503. "
-        "После первого Docker-запуска documents_count=6, search_mode=bm25. "
         "Проверка не обращается к Ollama."
     ),
     responses={503: {"model": NotReadyHealthResponse, "description": "Корпус не загружен"}},

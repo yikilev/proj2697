@@ -46,6 +46,9 @@ class DeterministicEncoder:
 
 
 class MemoryStorage:
+    def load_supervisors(self, thesis_ids):
+        return {}
+
     def __init__(self):
         self.snapshot = None
         self.reads = 0
@@ -73,7 +76,10 @@ def indexed_sample():
 def test_sample_index_lifespan_http_search_card_and_health(indexed_sample):
     storage = indexed_sample
     encoder = DeterministicEncoder()
-    records = {record["id"]: record for record in json.loads(SAMPLE.read_text(encoding="utf-8"))}
+    records = {
+        record["id"]: {**record, "supervisors": []}
+        for record in json.loads(SAMPLE.read_text(encoding="utf-8"))
+    }
     # Семантический порядок задан направлениями fake; Rasdaman совпадает
     # только с одной карточкой BM25. Ожидания не вычисляются поисковым кодом.
     ids = [
@@ -138,7 +144,9 @@ def test_reindex_is_visible_only_after_lifespan_restart(indexed_sample, tmp_path
     with TestClient(app) as client:
         original = client.post("/theses/search", json=query).json()
         old_card = client.get("/theses/hse-1162011207").json()
-        replacement = [{**old_card, "title": "Новая редакция", "url": "https://example.org/revised"}]
+        source_card = next(card for card in storage.snapshot.cards if card.id == old_card["id"])
+        replacement = [{**source_card.model_dump(mode="json"), "title": "Новая редакция",
+                        "url": "https://example.org/revised"}]
         path = tmp_path / "replacement.json"
         path.write_text(json.dumps(replacement), encoding="utf-8")
         build_index(path, encoder=DeterministicEncoder(), storage=storage)
@@ -152,7 +160,7 @@ def test_reindex_is_visible_only_after_lifespan_restart(indexed_sample, tmp_path
         assert response.status_code == 200
         assert response.json()["count"] == 1
         assert response.json()["results"][0]["title"] == "Новая редакция"
-        assert client.get("/theses/hse-1162011207").json() == replacement[0]
+        assert client.get("/theses/hse-1162011207").json() == {**replacement[0], "supervisors": []}
         assert client.get("/theses/hse-1154627811").status_code == 404
         assert client.get("/health").json()["documents_count"] == 1
         assert storage.reads == len(encoders) == 2

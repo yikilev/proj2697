@@ -9,6 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, f
 RequiredText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
+class Supervisor(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    id: int
+    full_name: str
+    profile_url: str | None
+
+
 class Thesis(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
 

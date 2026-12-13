@@ -9,7 +9,7 @@ from api.schemas import DebugSearchResult, SearchRequest, SearchResponse
 from domain.models import FusedHit, SearchHit, Thesis
 from external.embedder import Encoder, EncoderError, validate_vectors
 from infrastructure.search import BM25Index, SemanticIndex
-from infrastructure.storage import IndexSnapshot, IndexStorage, SQLiteStorage
+from infrastructure.storage import IndexSnapshot, IndexStorage, PostgresStorage
 from services.indexing import build_search_text, load_index, validate_index_snapshot
 
 
@@ -87,9 +87,9 @@ class SearchService:
 
 
 class BM25SearchService:
-    """Лексический поиск по карточкам SQLite, загруженным один раз при создании."""
+    """Лексический поиск по карточкам PostgreSQL, загруженным один раз при создании."""
 
-    def __init__(self, *, storage: SQLiteStorage) -> None:
+    def __init__(self, *, storage: PostgresStorage) -> None:
         cards = storage.load_cards(validate_snapshot=False)
         if not cards:
             raise ValueError("BM25 corpus is missing or empty")

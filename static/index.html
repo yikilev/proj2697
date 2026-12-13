@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Поиск выпускных квалификационных работ по теме и ключевым словам.">
+  <title>Поиск ВКР — библиотека работ</title>
+  <link rel="stylesheet" href="/static/search.css">
+  <script src="/static/search.js" defer></script>
+  <script src="/static/personal.js" defer></script>
+  <script src="/static/auth.js" defer></script>
+</head>
+<body>
+  <header class="header">
+    <a class="brand" href="/" aria-label="Поиск ВКР — главная"><span class="brand-icon" aria-hidden="true">ВКР</span> Библиотека работ</a>
+    <div class="account" aria-label="Вход в приложение">
+      <span id="user-name" hidden></span>
+      <button id="login-button" type="button" disabled>Войти через МИЭМ</button>
+      <button id="logout-button" type="button" hidden>Выйти</button>
+      <p id="auth-note" role="status">Проверяем доступность входа…</p>
+    </div>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">Выпускные квалификационные работы</p>
+      <h1 id="page-title">Найдите работу<br>по вашей теме</h1>
+      <p class="lead">Изучайте исследования, находите близкие темы<br class="desktop-break"> и переходите к оригинальным работам.</p>
+    </section>
+    <section class="search-panel" aria-label="Поиск работ">
+      <form id="search-form">
+        <label for="query">Что вы хотите исследовать?</label>
+        <textarea id="query" name="query" rows="3" maxlength="4000" required placeholder="Например, обработка спутниковых данных" aria-describedby="query-hint counter"></textarea>
+        <div class="input-footer"><span id="query-hint">Опишите тему или введите ключевые слова.</span><span id="counter">0 / 4000</span></div>
+        <div class="search-actions">
+          <div>
+            <p id="mode-note" class="mode-note">Поиск по словам · BM25</p>
+            <label id="hybrid-control" class="hybrid-control" hidden><input id="hybrid" type="checkbox"> Искать также по смыслу · hybrid</label>
+          </div>
+          <button id="search-button" type="submit" disabled>Найти работы</button>
+        </div>
+      </form>
+      <div class="service-note" role="status">
+        <div id="catalog-stats"></div>
+        <div id="service-note">Проверяем доступность библиотеки…</div>
+      </div>
+    </section>
+    <section id="personal" class="search-panel" aria-label="Личные списки" hidden>
+      <details>
+        <summary>Избранные работы</summary>
+        <ul id="favorite-theses" class="results"></ul>
+      </details>
+      <details>
+        <summary>Избранные преподаватели</summary>
+        <ul id="favorite-supervisors" class="results"></ul>
+      </details>
+      <details>
+        <summary>Сохранённые запросы</summary>
+        <ul id="saved-searches" class="results"></ul>
+      </details>
+    </section>
+    <div id="personal-error" class="error" role="alert" hidden></div>
+    <section id="results-section" class="results-section" aria-labelledby="results-title" aria-busy="false">
+      <div class="results-heading">
+        <h2 id="results-title">Результаты поиска</h2>
+        <span id="result-count"></span>
+        <button id="save-search" class="secondary" type="button" hidden>Сохранить поиск</button>
+      </div>
+      <div id="status" class="status" role="status" aria-live="polite"><span class="status-symbol" aria-hidden="true">⌕</span><p>Начните с интересующей вас темы</p><span>Здесь появятся найденные работы и ссылки на оригиналы.</span></div>
+      <div id="error" class="error" role="alert" hidden></div>
+      <ul id="results" class="results"></ul>
+    </section>
+    <dialog id="detail" aria-label="Карточка работы">
+      <form method="dialog"><button class="secondary">Закрыть</button></form>
+      <div id="detail-content"></div>
+    </dialog>
+    <noscript><p class="error">Для поиска включите JavaScript в браузере.</p></noscript>
+  </main>
+  <footer>Библиотека ВКР<span>Результаты из корпуса опубликованных работ</span></footer>
+</body>
+</html>

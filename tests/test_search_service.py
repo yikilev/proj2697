@@ -41,6 +41,9 @@ class FakeEncoder:
 
 
 class MemoryStorage:
+    def load_supervisors(self, thesis_ids):
+        return {}
+
     def __init__(self, snapshot=None):
         self.snapshot = snapshot
         self.reads = 0

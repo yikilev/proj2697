@@ -5,17 +5,22 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
 from pathlib import Path
-import sqlite3
+import psycopg
 from threading import Lock
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from api.favorites import router as favorites_router
 from api.routes import router
+from api.saved_searches import router as saved_searches_router
+from api.access import PublicAccessMiddleware
+from api.auth import configure_auth, router as auth_router
 from config.settings import load_settings
 from external.embedder import Encoder, OllamaEncoder
-from infrastructure.storage import IndexStorage, SQLiteStorage
-from services.indexing import read_corpus
+from infrastructure.storage import IndexStorage, PostgresStorage
 from services.search import BM25SearchService, SearchService
 
 
@@ -28,9 +33,9 @@ class AppDependencies:
 def _initialize_service(
     app: FastAPI,
     dependency_factory: Callable[[], AppDependencies] | None,
-    seed_demo: bool,
 ) -> SearchService | BM25SearchService | None:
     settings = load_settings()
+    app.state.admin_token = settings.admin_token
     logging.basicConfig(
         level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         datefmt="%H:%M:%S",
@@ -44,70 +49,49 @@ def _initialize_service(
         app.state.storage = dependencies.storage
         app.state.encoder = dependencies.encoder
         return service
-    if settings.ollama_enabled:
-        encoder = OllamaEncoder(settings.ollama_base_url, settings.ollama_timeout_seconds)
-        storage = SQLiteStorage(settings.database_path)
-        try:
+    storage = PostgresStorage(settings.database_url)
+    # Lifespan owns the pool even if loading the model or corpus fails.
+    app.state.storage = storage
+    try:
+        if settings.ollama_enabled:
+            encoder = OllamaEncoder(settings.ollama_base_url, settings.ollama_timeout_seconds)
+            app.state.encoder = encoder
             snapshot = storage.load_snapshot()
-            service = None if snapshot is None else SearchService.from_snapshot(
+            return None if snapshot is None else SearchService.from_snapshot(
                 snapshot, encoder=encoder, encode_lock=app.state.encode_lock,
             )
-        except (ValueError, OSError, sqlite3.Error) as error:
-            raise RuntimeError(
-                f"Гибридный индекс несовместим или повреждён: {error}. "
-                "Остановите API. Проверьте DATABASE_PATH в .env или окружении. "
-                "Для переиндексации нужен исходный UTF-8 JSON-массив карточек; "
-                "объект HTTP-импорта сначала преобразуйте в массив cards. "
-                "Из корня проекта запустите python -m scripts.build_index --input "
-                '"путь к подготовленному массиву.json". Это полностью заменит корпус. '
-                "Для повреждённой БД выберите новый DATABASE_PATH, сохранив старый файл. "
-                "Подготовка входного файла и восстановление описаны в README.md."
-            ) from error
-        app.state.storage = storage
-        app.state.encoder = encoder
-        return service
-    try:
-        storage = SQLiteStorage(settings.database_path)
         cards = storage.load_cards(validate_snapshot=False)
-        if cards is None and seed_demo:
-            cards = read_corpus(Path(__file__).resolve().parent / "data/sample_theses.json")
-            service = BM25SearchService.from_cards(cards)
-            storage.replace_cards(cards)
-            logging.getLogger(__name__).info("Демокорпус сохранён: %s карточек", len(cards))
-            app.state.storage = storage
-            return service
-        service = None if cards is None else BM25SearchService.from_cards(cards)
-        app.state.storage = storage
-        return service
-    except (OSError, sqlite3.Error) as error:
+        return None if cards is None else BM25SearchService.from_cards(cards)
+    except (ValueError, psycopg.Error):
         raise RuntimeError(
-            f"DATABASE_PATH: не удалось прочитать корпус SQLite или сохранить демоданные: {settings.database_path}"
-        ) from error
+            "Не удалось загрузить индекс PostgreSQL. Проверьте DATABASE_URL и миграции "
+            "(python -m scripts.migrate). При несовместимой модели остановите API и "
+            "переиндексируйте исходный JSON: python -m scripts.build_index --input corpus.json."
+        ) from None
 
 
 def create_app(
-    *, dependency_factory: Callable[[], AppDependencies] | None = None, seed_demo: bool = False,
+    *, dependency_factory: Callable[[], AppDependencies] | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        service = await run_in_threadpool(_initialize_service, app, dependency_factory, seed_demo)
-        app.state.search_service = service
         try:
+            app.state.search_service = await run_in_threadpool(_initialize_service, app, dependency_factory)
             yield
         finally:
+            if dependency_factory is None and app.state.storage is not None:
+                await run_in_threadpool(app.state.storage.close)
             app.state.search_service = None
             app.state.storage = None
             app.state.encoder = None
+            app.state.admin_token = None
 
     app = FastAPI(
         title="Поиск выпускных квалификационных работ",
         description=(
-            "Поиск по карточкам ВКР. В Docker автоматически загружается демокорпус из шести "
-            "работ, если SQLite ещё отсутствует. Откройте **POST /theses/search**, выберите "
-            "пример, нажмите **Try it out → Execute**. Запрос `Rasdaman` находит работу "
-            "«LLM для описания спутниковых данных». BM25 работает без моделей и Ollama. "
-            "Hybrid требует отдельно подключённой Ollama и недоступен в стандартном Docker-запуске. "
-            "**PUT /theses полностью заменяет корпус**, поэтому для первого поиска импорт не нужен."
+            "Поиск по карточкам ВКР. Администратор загружает корпус через **PUT /theses**, затем используйте "
+            "**POST /theses/search**. BM25 работает без Ollama, hybrid требует эмбеддера. "
+            "**PUT /theses полностью заменяет корпус** в PostgreSQL."
         ),
         version="0.1.0",
         lifespan=lifespan,
@@ -115,15 +99,29 @@ def create_app(
     app.state.search_service = None
     app.state.storage = None
     app.state.encoder = None
+    app.state.admin_token = None
     app.state.import_lock = Lock()
     app.state.encode_lock = Lock()
+    app.add_middleware(PublicAccessMiddleware)
+    configure_auth(app)
+    static_dir = Path(__file__).resolve().parent / "static"
+
+    @app.get("/", include_in_schema=False)
+    def search_page():
+        return FileResponse(static_dir / "index.html", headers={
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; "
+                "connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'self'",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        })
+
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
     app.include_router(router)
+    app.include_router(auth_router)
+    app.include_router(favorites_router)
+    app.include_router(saved_searches_router)
     return app
-
-
-def create_demo_app() -> FastAPI:
-    """Фабрика Docker-запуска: существующий корпус никогда не заменяется демоданными."""
-    return create_app(seed_demo=True)
 
 
 app = create_app()

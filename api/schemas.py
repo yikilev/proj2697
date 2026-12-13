@@ -1,10 +1,16 @@
 """Контракты запросов и ответов без зависимости от FastAPI."""
 
+from datetime import datetime
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator, model_validator
 
-from domain.models import Thesis
+from domain.models import Supervisor, Thesis
+
+
+class StatsResponse(BaseModel):
+    works_count: int = Field(ge=0)
+    supervisors_count: int = Field(ge=0)
 
 
 class HealthResponse(BaseModel):
@@ -65,7 +71,7 @@ class ReplaceThesesResponse(BaseModel):
     search_mode: Literal["bm25", "hybrid"] = "bm25"
 
 
-class SearchRequest(BaseModel):
+class SearchParameters(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     search_mode: Literal["bm25", "hybrid"] = Field(
@@ -76,7 +82,6 @@ class SearchRequest(BaseModel):
         Field(description="Тема или слова из карточки ВКР", examples=["Rasdaman"]),
     ]
     top_k: int = Field(default=10, ge=1, le=100, description="Максимальное число результатов")
-    debug: bool = Field(default=False, description="Добавить оценки и позиции отдельных поисковых каналов")
 
     @field_validator("query")
     @classmethod
@@ -86,7 +91,26 @@ class SearchRequest(BaseModel):
         return value
 
 
-class SearchResult(Thesis):
+class SearchRequest(SearchParameters):
+    debug: bool = Field(default=False, description="Добавить оценки и позиции отдельных поисковых каналов")
+
+
+class SavedSearch(SearchParameters):
+    id: int
+    created_at: datetime
+
+
+class ThesisResponse(Thesis):
+    supervisors: list[Supervisor] = Field(default_factory=list)
+
+
+class FavoriteThesis(ThesisResponse):
+    # Каталог допускает отсутствие аннотации и ссылки у неиндексированных ВКР.
+    abstract: str | None
+    url: HttpUrl | None
+
+
+class SearchResult(ThesisResponse):
     score: float = Field(allow_inf_nan=False)
 
 

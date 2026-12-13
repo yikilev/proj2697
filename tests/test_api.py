@@ -145,7 +145,7 @@ def test_card_and_unknown_id(running, snapshot):
     client, assembly = running
     response = client.get("/theses/2")
     assert response.status_code == 200
-    assert response.json() == snapshot.cards[0].model_dump(mode="json")
+    assert response.json() == {**snapshot.cards[0].model_dump(mode="json"), "supervisors": []}
     missing = client.get("/theses/missing")
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Работа не найдена"}
@@ -249,9 +249,9 @@ def test_import_main_does_not_prepare_service_or_open_database(monkeypatch):
     connect = Mock(side_effect=AssertionError("Database opened during import"))
     monkeypatch.setattr("services.search.SearchService.__init__", service)
     monkeypatch.setattr("services.search.BM25SearchService.__init__", service)
-    monkeypatch.setattr("infrastructure.storage.SQLiteStorage.__init__", service)
+    monkeypatch.setattr("infrastructure.storage.PostgresStorage.__init__", service)
     monkeypatch.setattr("config.settings.load_settings", service)
-    monkeypatch.setattr("sqlite3.connect", connect)
+    monkeypatch.setattr("psycopg.connect", connect)
     module = runpy.run_module("main")
     assert module["app"].state.search_service is None
     service.assert_not_called()

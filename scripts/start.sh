@@ -16,7 +16,7 @@ compose() { docker compose -p proj2697 -f compose.yaml "$@"; }
 cleanup() {
     status=$?
     trap - EXIT INT TERM
-    echo "Stopping backend (SQLite volume is preserved)..."
+    echo "Stopping backend (PostgreSQL volume is preserved)..."
     compose stop --timeout 10 || echo "Stop failed. Run: docker compose -p proj2697 -f compose.yaml stop" >&2
     exit "$status"
 }
@@ -25,14 +25,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if ! compose up --build --wait --wait-timeout 120; then
-    echo "Backend failed to start or /health did not become ready within 120 seconds. Details:" >&2
+    echo "Backend failed to start or API did not start within 120 seconds. Details:" >&2
     compose ps -a || true
     compose logs --tail 80 backend || true
     exit 1
 fi
 
-url=http://localhost:8000/docs
-echo "Swagger: $url"
+address=$(compose port backend 8000)
+url="http://$address/"
+echo "Search: $url"
+echo "Swagger: ${url}docs"
 echo "Press Ctrl+C to stop the backend and keep the data."
 # Some Linux browser launchers wait until the browser closes; keep streaming logs.
 (

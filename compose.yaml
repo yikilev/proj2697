@@ -1,24 +1,51 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-proj2697}
+      POSTGRES_USER: proj2697
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U proj2697 -d postgres']
+      interval: 2s
+      timeout: 3s
+      retries: 60
   backend:
     build: .
+    restart: unless-stopped
     environment:
-      DATABASE_PATH: /var/lib/proj2697/theses.sqlite3
+      DATABASE_URL: postgresql://proj2697:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-proj2697}
       OLLAMA_ENABLED: "false"
-      LOG_LEVEL: INFO
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      KEYCLOAK_ISSUER_URL: ${KEYCLOAK_ISSUER_URL:-}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
+      KEYCLOAK_CALLBACK_URL: ${KEYCLOAK_CALLBACK_URL:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: [sh, -c, 'python -m scripts.migrate && exec python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1 --no-proxy-headers']
     ports:
-      - "127.0.0.1:8000:8000"
-    volumes:
-      - corpus:/var/lib/proj2697
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
+      # Empty corpus is valid: /health remains 503 until PUT /theses.
       test:
         - CMD
         - python
         - -c
-        - "from urllib.request import build_opener, ProxyHandler; build_opener(ProxyHandler({})).open('http://127.0.0.1:8000/health', timeout=2).close()"
+        - "from urllib.request import build_opener, ProxyHandler; build_opener(ProxyHandler({})).open('http://127.0.0.1:8000/openapi.json', timeout=2).close()"
       interval: 2s
       timeout: 3s
       retries: 60
     stop_grace_period: 10s
 
 volumes:
-  corpus:
+  postgres_data:

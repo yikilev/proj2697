@@ -1,5 +1,3 @@
-import sqlite3
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -9,7 +7,6 @@ from fastapi.testclient import TestClient
 from api.routes import router
 from api.schemas import SearchRequest
 from domain.models import Thesis
-from infrastructure.storage import SQLiteStorage
 from services.indexing import read_corpus
 from services.search import BM25SearchService
 from tests.test_search_service import DIAGNOSTICS, snapshot as snapshot
@@ -27,8 +24,8 @@ def cards():
 
 
 @pytest.fixture
-def storage(tmp_path, cards):
-    storage = SQLiteStorage(tmp_path / "index.sqlite")
+def storage(postgres, cards):
+    storage = postgres
     storage.replace_cards(cards)
     return storage
 
@@ -39,10 +36,11 @@ def service(storage):
 
 
 @pytest.fixture
-def client(service):
+def client(service, storage):
     # Изолированная проверка маршрутов; штатный lifespan проверяется в test_startup.
     app = FastAPI()
     app.state.search_service = service
+    app.state.storage = storage
     app.include_router(router)
     with TestClient(app) as client:
         yield client
@@ -72,9 +70,8 @@ def test_http_matches_top_k_stable_order_and_debug(client, cards, top_k, ids):
             for hit in debug_body["results"]
         ]
         assert debug_body == body
-    original_cards = {card.id: card.model_dump(mode="json") for card in cards}
+    original_cards = {card.id: {**card.model_dump(mode="json"), "supervisors": []} for card in cards}
     for hit in body["results"]:
-        assert set(hit) == set(Thesis.model_fields) | {"score"}
         assert {key: value for key, value in hit.items() if key != "score"} == original_cards[hit["id"]]
 
 
@@ -96,7 +93,7 @@ def test_search_text_fields_and_tokenization(service, query, ids):
 def test_card_lookup_health_and_openapi(client, cards):
     card = client.get("/theses/2")
     assert card.status_code == 200
-    assert card.json() == cards[0].model_dump(mode="json")
+    assert card.json() == {**cards[0].model_dump(mode="json"), "supervisors": []}
     missing = client.get("/theses/missing")
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Работа не найдена"}
@@ -125,30 +122,23 @@ def test_invalid_search_is_422(client, payload):
 
 
 @pytest.mark.parametrize("kind", ["cards", "snapshot"])
-def test_reads_sqlite_once_without_vectors(storage, snapshot, monkeypatch, kind):
+def test_reads_postgres_once_without_vectors(storage, snapshot, monkeypatch, kind):
     if kind == "snapshot":
         storage.replace_snapshot(snapshot)
-    connect = sqlite3.connect
-    connections = []
+    original = storage.load_cards
+    calls = []
 
-    def authorize(action, table, column, database, trigger):
-        if action == sqlite3.SQLITE_READ and table == "vectors":
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
+    def load_cards(**kwargs):
+        calls.append(kwargs)
+        return original(**kwargs)
 
-    def guarded_connect(*args, **kwargs):
-        connection = connect(*args, **kwargs)
-        connection.set_authorizer(authorize)
-        connections.append(connection)
-        return connection
-
-    monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+    monkeypatch.setattr(storage, "load_cards", load_cards)
     service = BM25SearchService(storage=storage)
     for _ in range(3):
         assert service.search(SearchRequest(query="Поиск")).count == 2
         assert service.get_thesis("2").title == "Поиск"
         assert service.health()["embedding_model"] is None
-    assert len(connections) == 1
+    assert calls == [{"validate_snapshot": False}]
 
 
 def test_reindex_visible_only_to_new_service_and_returned_cards_are_isolated(storage, service, cards):
@@ -163,7 +153,7 @@ def test_reindex_visible_only_to_new_service_and_returned_cards_are_isolated(sto
     assert service.search(request).model_dump() == original
     assert service.get_thesis("new") is None
     assert service.health()["documents_count"] == 3
-    restarted = BM25SearchService(storage=SQLiteStorage(storage.path))
+    restarted = BM25SearchService(storage=storage)
     assert restarted.search(request).count == 0
     assert restarted.search(SearchRequest(query="Роботы")).results[0].id == "new"
     assert restarted.get_thesis("2") is None
@@ -183,11 +173,10 @@ def test_candidate_limit_and_nonpositive_bm25_scores(storage, cards, size):
     assert [hit.score for hit in response.results] == [1 / (60 + rank) for rank in range(1, response.count + 1)]
 
 
-def test_missing_corpus_fails_without_creating_database(tmp_path):
-    path = tmp_path / "absent" / "index.sqlite"
+def test_missing_corpus_fails_without_creating_database(postgres):
     with pytest.raises(ValueError, match="BM25 corpus is missing or empty"):
-        BM25SearchService(storage=SQLiteStorage(path))
-    assert not path.parent.exists()
+        BM25SearchService(storage=postgres)
+    assert postgres.load_cards() is None
 
 
 def test_bm25_score_order_precedes_id_order(storage, cards):
@@ -213,17 +202,17 @@ def test_zero_bm25_score_does_not_remove_matching_card(storage, cards):
 
 
 def test_empty_saved_corpus_fails(storage):
-    with closing(sqlite3.connect(storage.path)) as connection, connection:
+    with storage.pool.connection() as connection:
         connection.execute("DELETE FROM cards")
     with pytest.raises(ValueError, match="Stored corpus must be nonempty"):
         BM25SearchService(storage=storage)
 
 
-def test_real_sample_cards_in_temporary_sqlite(tmp_path):
+def test_real_sample_cards_in_temporary_postgres(postgres):
     cards = read_corpus(Path(__file__).resolve().parents[1] / "data" / "sample_theses.json")
-    storage = SQLiteStorage(tmp_path / "sample.sqlite")
+    storage = postgres
     storage.replace_cards(cards)
-    service = BM25SearchService(storage=SQLiteStorage(storage.path))
+    service = BM25SearchService(storage=storage)
     response = service.search(SearchRequest(query="Rasdaman", debug=True))
     assert response.count > 0
     expected = {card.id: card for card in cards}

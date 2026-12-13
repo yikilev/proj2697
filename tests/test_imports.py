@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_application_imports_without_io_or_test_dependencies(tmp_path, monkeypatch):
     monkeypatch.setenv("SEARCH_MODE", "invalid-until-startup")
-    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "absent" / "theses.sqlite3"))
+    monkeypatch.setenv("DATABASE_URL", "invalid-until-startup")
     modules = ["main"]
     for package in ("api", "config", "domain", "external", "infrastructure", "scripts", "services"):
         modules.extend(
@@ -39,7 +39,7 @@ class NoIntegrationOrTestImports:
 
 def audit(event, args):
     if event in {
-        "sqlite3.connect", "socket.connect", "socket.bind", "socket.getaddrinfo",
+        "socket.connect", "socket.bind", "socket.getaddrinfo",
         "subprocess.Popen", "os.system", "os.mkdir", "os.remove", "os.rename",
     }:
         reject("External action: " + event)
@@ -47,7 +47,7 @@ def audit(event, args):
         path, mode, flags = args
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
             reject("File write: " + str(path))
-        if isinstance(path, str) and path.endswith((".json", ".db", ".sqlite", ".sqlite3", ".bin", ".safetensors")):
+        if isinstance(path, str) and path.endswith((".json", ".db", ".bin", ".safetensors")):
             reject("Data read during import: " + path)
 
 
