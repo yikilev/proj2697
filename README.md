@@ -64,6 +64,43 @@ docker compose -p proj2697 -f compose.yaml port backend 8000
 без Ollama и GPU. Для личных списков заполните настройки МИЭМ ниже и повторите
 `bash scripts/deploy.sh`.
 
+## Автоматическое обновление с GitHub
+
+После push в `main` GitHub Actions запускает тесты на Ubuntu с Python 3.12
+и при успехе обновляет ветку `production`. Для pull request выполняются только
+тесты. Не отправляйте коммиты в `production` вручную. Ограничьте запись в обе
+ветки доверенными участниками, поскольку код деплоя получает доступ к Docker.
+
+Для первой установки на Ubuntu с Git, Docker и Compose v2 дождитесь успешного
+задания `publish`. Войдите под обычным пользователем с домашним каталогом
+`/home/ИМЯ`. Для публичного репозитория достаточно доступа к GitHub по HTTPS.
+
+```bash
+git clone --branch main https://github.com/yikilev/proj2697.git ~/proj2697
+cd ~/proj2697
+sudo install -m 644 scripts/systemd/proj2697-deploy@.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now "proj2697-deploy@$USER.timer"
+```
+
+Таймер запускает проверку через пять секунд и затем через минуту после
+окончания предыдущей проверки. Сервер обновляет чистую копию `main` только
+при совпадении удалённых `main` и `production`. После успешного завершения
+`scripts/deploy.sh` он записывает коммит в `.git/deployed-commit`. При ошибке
+проверка повторится. Автоматического отката нет. Успех `publish` означает,
+что версия доступна для установки. Результат установки виден на сервере.
+
+```bash
+systemctl status "proj2697-deploy@$USER.timer" --no-pager
+journalctl -u "proj2697-deploy@$USER.service" -n 50 --no-pager
+cat ~/proj2697/.git/deployed-commit
+curl -fsS http://127.0.0.1:8000/health
+```
+
+Для приостановки обновлений выполните
+`sudo systemctl disable --now "proj2697-deploy@$USER.timer"`.
+Уже начавшийся деплой при этом продолжится.
+
 ## Необязательный вход через МИЭМ
 
 Поиск публичный. Кнопка «Войти через МИЭМ» запускает Authorization Code Flow

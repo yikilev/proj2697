@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new tested proj2697 commit
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
