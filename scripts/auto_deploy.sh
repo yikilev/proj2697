@@ -3,7 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 
 export GIT_TERMINAL_PROMPT=0
-git fetch --quiet --atomic --no-tags origin \
+timeout 45s git fetch --quiet --atomic --no-tags origin \
     refs/heads/main:refs/remotes/origin/main \
     refs/heads/production:refs/remotes/origin/production
 
