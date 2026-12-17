@@ -5,7 +5,9 @@ click==8.5.1
 fastapi==0.162.4
 h11==0.16.0
 idna==3.20
-numpy==2.4.6
+# The Linux deployment VM lacks the x86-64-v2 instructions required by NumPy 2.4 wheels.
+numpy==2.3.5; sys_platform == "linux" and platform_machine == "x86_64"
+numpy==2.4.6; sys_platform != "linux" or platform_machine != "x86_64"
 opentelemetry-api==1.45.2
 pydantic==2.14.3
 pydantic_core==2.50.4
